@@ -143,7 +143,10 @@ impl<'a> GroupCtx<'a> {
             .path_selector(&base_dir)
             .map_err(|e| format!("Invalid pattern: {e}"))?;
         let hasher = if config.cache {
-            FileHasher::new_cached(config.hash_fn, transform, log)?
+            let cache_dir = config.cache_dir.as_ref().ok_or_else(|| {
+                Error::new("--cache-dir <PATH> is required when --cache is enabled".to_string())
+            })?;
+            FileHasher::new_cached(config.hash_fn, transform, log, cache_dir)?
         } else {
             FileHasher::new(config.hash_fn, transform, log)
         };
@@ -1255,6 +1258,16 @@ pub fn group_files(config: &GroupConfig, log: &dyn Log) -> Result<Vec<FileGroup<
     groups
         .par_iter_mut()
         .for_each(|g| g.sort_by_path(&ctx.group_filter.root_paths));
+
+    if ctx.config.cache {
+        if let Some(ref cache_dir) = ctx.config.cache_dir {
+            log.info(format!(
+                "Cache saved to directory: {}",
+                cache_dir.display()
+            ));
+        }
+    }
+
     Ok(groups)
 }
 

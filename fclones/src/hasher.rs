@@ -224,14 +224,18 @@ impl FileHasher<'_> {
         }
     }
 
-    /// Creates a default hasher with caching enabled
-    pub fn new_cached(
+    /// Creates a default hasher with caching enabled.
+    /// The cache database is stored in the specified `cache_dir` directory.
+    pub fn new_cached<'a>(
         algorithm: HashFn,
         transform: Option<Transform>,
-        log: &dyn Log,
-    ) -> Result<FileHasher<'_>, Error> {
+        log: &'a dyn Log,
+        cache_dir: &std::path::Path,
+    ) -> Result<FileHasher<'a>, Error> {
         let transform_command_str = transform.as_ref().map(|t| t.command_str.as_str());
-        let cache = HashCache::open_default(transform_command_str, algorithm)?;
+        let hash_db_path = cache_dir.join("fclones");
+        let cache =
+            HashCache::open(&Path::from(hash_db_path), transform_command_str, algorithm)?;
         Ok(FileHasher {
             algorithm,
             buf_len: 65536,

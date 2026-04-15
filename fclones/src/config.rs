@@ -337,6 +337,13 @@ pub struct GroupConfig {
     #[arg(long)]
     pub cache: bool,
 
+    /// Specify the directory for storing the hash cache database.
+    ///
+    /// This option is required when `--cache` is enabled.
+    /// If `--cache` is not used, this option can be omitted.
+    #[arg(long, value_name = "PATH")]
+    pub cache_dir: Option<PathBuf>,
+
     /// Set the sizes of thread-pools
     ///
     /// The spec has the following format: `[<name>:]<r>[,<s>]`.
