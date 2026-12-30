@@ -492,31 +492,16 @@ pub(crate) fn get_file_extents(path: &Path) -> io::Result<Vec<(u64, u64)>> {
 /// Holes are implicit in FIEMAP, so the same physical data can appear
 /// at different offsets in two sparse files of equal length.
 ///
-/// Returns `Ok(Vec::new())` if the file has no shared (reflinked) extents,
-/// since non-shared extent collisions are meaningless on filesystems like ext4.
+/// Fall back to hashing if the mapping is incomplete or includes private
+/// data. For example, delayed allocations can have identical placeholder
+/// offsets while their dirty pages contain different bytes.
 #[cfg(target_os = "linux")]
 pub(crate) fn get_file_extents(path: &Path) -> io::Result<Vec<(u64, u64, u64)>> {
     use crate::rlimit::RLIMIT_OPEN_FILES;
 
     let _open_files_guard = RLIMIT_OPEN_FILES.clone().access_owned();
-    let extents_iter = fiemap::fiemap(path.to_path_buf())?;
-    let mut result = Vec::new();
-    let mut has_shared = false;
-    for extent in extents_iter {
-        let extent = extent?;
-        if extent.fe_flags.contains(fiemap::FiemapExtentFlags::SHARED) {
-            has_shared = true;
-        }
-        result.push((extent.fe_logical, extent.fe_physical, extent.fe_length));
-    }
-    // Only return extents if any are marked SHARED by the kernel.
-    // On filesystems without reflink support (ext4, tmpfs), independent files
-    // can coincidentally share the same physical block offset.
-    if has_shared {
-        Ok(result)
-    } else {
-        Ok(Vec::new())
-    }
+    let file = fs::File::open(path.to_path_buf())?;
+    crate::reflink_check::shared_extents(&file)
 }
 
 /// Returns the full physical extent map of a file.

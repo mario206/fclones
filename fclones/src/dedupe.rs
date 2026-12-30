@@ -830,6 +830,7 @@ where
 /// (or linked).
 fn partition(
     group: FileGroup<PathAndMetadata>,
+    op: &DedupeOp,
     config: &DedupeConfig,
     log: &dyn Log,
 ) -> Result<PartitionedFileGroup, Error> {
@@ -909,6 +910,17 @@ fn partition(
     // If the set to retain is smaller than the number of files we must keep (rf), then
     // move some higher priority files from `to_drop` and append them to `to_retain`.
     let n = max(1, config.rf_over.unwrap_or(1));
+    // Only change the default source after validating files and honoring
+    // explicit retention rules. Each subgroup here represents one inode.
+    if matches!(op, DedupeOp::RefLink(_))
+        && n == 1
+        && to_retain.is_empty()
+        && config.priority.is_empty()
+        && config.isolated_roots.is_empty()
+        && !config.match_links
+    {
+        prefer_shared_source(&mut to_drop);
+    }
     let missing_count = min(to_drop.len(), n.saturating_sub(to_retain.len()));
     to_retain.extend(to_drop.drain(0..missing_count));
 
@@ -917,6 +929,33 @@ fn partition(
         to_keep: to_retain.into_iter().flat_map(|g| g.files).collect(),
         to_drop: to_drop.into_iter().flat_map(|g| g.files).collect(),
     })
+}
+
+/// Prefer the mapping already shared by the most inodes. Reports can be
+/// saved and replayed, so check the current mapping on this device. This
+/// only chooses a source: it never authorizes skipping a destination.
+fn prefer_shared_source(files: &mut [FileSubGroup<PathAndMetadata>]) {
+    if files.len() < 3 || !cfg!(any(target_os = "linux", target_os = "macos")) {
+        return;
+    }
+    let mut mappings = HashMap::new();
+    for (i, subgroup) in files.iter().enumerate() {
+        let Ok(extents) = crate::file::get_file_extents(&subgroup.files[0].path) else {
+            continue;
+        };
+        if !extents.is_empty() {
+            let (count, _) = mappings.entry(extents).or_insert((0usize, i));
+            *count += 1;
+        }
+    }
+    // Keep report order on ties and when nothing is shared.
+    if let Some((_, first)) = mappings
+        .into_values()
+        .filter(|&(count, _)| count > 1)
+        .max_by_key(|&(count, first)| (count, Reverse(first)))
+    {
+        files[..=first].rotate_right(1);
+    }
 }
 
 /// Generates a list of commands that will remove the redundant files in the groups provided
@@ -971,7 +1010,7 @@ where
                     vec![group]
                 };
                 for group in groups {
-                    match partition(group, config, log) {
+                    match partition(group, &op, config, log) {
                         Ok(group) => {
                             let mut cmds = group.dedupe_script(&op, &devices);
                             if config.trust_fast_reflinked_check.unwrap_or(false) {
@@ -1298,7 +1337,7 @@ mod test {
             let group = make_group(root, FileHash::from_str("00").unwrap());
             let group = group.map(|p| PathAndMetadata::new(p).unwrap());
             let config = DedupeConfig::default();
-            let partitioned = partition(group, &config, &StdLog::new()).unwrap();
+            let partitioned = partition(group, &DedupeOp::Remove, &config, &StdLog::new()).unwrap();
             assert_eq!(partitioned.to_keep.len(), 1);
             assert_eq!(partitioned.to_drop.len(), 2);
         })
@@ -1313,7 +1352,7 @@ mod test {
                 modified_before: Some(DateTime::from(Local::now() - Duration::days(1))),
                 ..DedupeConfig::default()
             };
-            let partitioned = partition(group, &config, &StdLog::new());
+            let partitioned = partition(group, &DedupeOp::Remove, &config, &StdLog::new());
             assert!(partitioned.is_err());
         })
     }
@@ -1329,7 +1368,7 @@ mod test {
                 ..DedupeConfig::default()
             };
             let group = group.map(|p| PathAndMetadata::new(p).unwrap());
-            let partitioned = partition(group, &config, &StdLog::new()).unwrap();
+            let partitioned = partition(group, &DedupeOp::Remove, &config, &StdLog::new()).unwrap();
             assert!(!partitioned.to_drop.iter().any(|m| m.path == path));
             assert!(!partitioned.to_keep.iter().any(|m| m.path == path));
         })
@@ -1353,9 +1392,9 @@ mod test {
                 ..DedupeConfig::default()
             };
             let group = group.map(|p| PathAndMetadata::new(p).unwrap());
-            let partitioned_1 = partition(group.clone(), &config, &StdLog::new()).unwrap();
+            let partitioned_1 = partition(group.clone(), &DedupeOp::Remove, &config, &StdLog::new()).unwrap();
             config.priority = vec![Priority::Oldest];
-            let partitioned_2 = partition(group, &config, &StdLog::new()).unwrap();
+            let partitioned_2 = partition(group, &DedupeOp::Remove, &config, &StdLog::new()).unwrap();
 
             assert_ne!(
                 path_set(&partitioned_1.to_keep),
@@ -1383,13 +1422,13 @@ mod test {
                 priority: vec![Priority::MostRecentlyModified],
                 ..DedupeConfig::default()
             };
-            let partitioned_1 = partition(group.clone(), &config, &StdLog::new()).unwrap();
+            let partitioned_1 = partition(group.clone(), &DedupeOp::Remove, &config, &StdLog::new()).unwrap();
 
             let config = DedupeConfig {
                 priority: vec![Priority::LeastRecentlyModified],
                 ..DedupeConfig::default()
             };
-            let partitioned_2 = partition(group, &config, &StdLog::new()).unwrap();
+            let partitioned_2 = partition(group, &DedupeOp::Remove, &config, &StdLog::new()).unwrap();
 
             assert_ne!(
                 path_set(&partitioned_1.to_keep),
@@ -1413,13 +1452,13 @@ mod test {
                 ..DedupeConfig::default()
             };
 
-            let p = partition(group.clone(), &config, &StdLog::new()).unwrap();
+            let p = partition(group.clone(), &DedupeOp::Remove, &config, &StdLog::new()).unwrap();
             assert_eq!(p.to_keep.len(), 1);
             assert_eq!(&p.to_keep[0].path, &group.files[0].path);
 
             config.keep_name_patterns = vec![];
             config.keep_path_patterns = vec![Pattern::glob("**/file_1").unwrap()];
-            let p = partition(group.clone(), &config, &StdLog::new()).unwrap();
+            let p = partition(group.clone(), &DedupeOp::Remove, &config, &StdLog::new()).unwrap();
             assert_eq!(p.to_keep.len(), 1);
             assert_eq!(&p.to_keep[0].path, &group.files[0].path);
         })
@@ -1435,13 +1474,13 @@ mod test {
                 name_patterns: vec![Pattern::glob("*_3").unwrap()],
                 ..DedupeConfig::default()
             };
-            let p = partition(group.clone(), &config, &StdLog::new()).unwrap();
+            let p = partition(group.clone(), &DedupeOp::Remove, &config, &StdLog::new()).unwrap();
             assert_eq!(p.to_drop.len(), 1);
             assert_eq!(&p.to_drop[0].path, &group.files[2].path);
 
             config.name_patterns = vec![];
             config.path_patterns = vec![Pattern::glob("**/file_3").unwrap()];
-            let p = partition(group.clone(), &config, &StdLog::new()).unwrap();
+            let p = partition(group.clone(), &DedupeOp::Remove, &config, &StdLog::new()).unwrap();
             assert_eq!(p.to_drop.len(), 1);
             assert_eq!(&p.to_drop[0].path, &group.files[2].path);
         })
@@ -1469,7 +1508,7 @@ mod test {
             };
 
             let group = group.map(|p| PathAndMetadata::new(p).unwrap());
-            let p = partition(group, &config, &StdLog::new()).unwrap();
+            let p = partition(group, &DedupeOp::Remove, &config, &StdLog::new()).unwrap();
             assert_eq!(p.to_drop.len(), 3);
             assert!(p
                 .to_drop
@@ -1514,7 +1553,7 @@ mod test {
 
             let config = DedupeConfig::default();
             let group = group.map(|p| PathAndMetadata::new(p).unwrap());
-            let p = partition(group, &config, &StdLog::new()).unwrap();
+            let p = partition(group, &DedupeOp::Remove, &config, &StdLog::new()).unwrap();
 
             // drop A files because file_a2 appears after file_b1 in the files vector
             assert_eq!(p.to_drop.len(), 2);

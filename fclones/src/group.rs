@@ -897,76 +897,85 @@ fn remove_same_files(
     groups
 }
 
-/// Removes files from a group that share the same physical extents as another file
-/// already in the group (i.e. reflinked files). Returns the number of files removed.
-///
-/// Hardlinked/symlinked files (same FileId) are always preserved — they are already
-/// handled by the existing FileId-based dedup logic. Their extents are still registered
-/// so that reflinks sharing the same physical blocks are properly collapsed.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-fn deduplicate_by_extents(files: &mut Vec<FileInfo>, progress: &dyn Fn(u64)) -> usize {
-    use std::collections::HashSet;
+/// Only representatives go through hashing. Their peers are still separate
+/// inodes and must be available to dedupe if another physical copy survives.
+type ReflinkPeers = HashMap<FileId, Vec<FileInfo>>;
 
-    // Count how many times each FileId appears; >1 means hardlinks/symlinks
-    let mut id_counts: HashMap<FileId, usize> = HashMap::new();
-    for f in files.iter() {
-        *id_counts.entry(f.id).or_default() += 1;
-    }
-
-    let mut seen_extents = HashSet::new();
-    let mut seen_ids: HashSet<FileId> = HashSet::new();
-    let original_len = files.len();
-    files.retain(|f| {
-        progress(1);
-        let is_hardlink = id_counts.get(&f.id).copied().unwrap_or(0) > 1;
-
-        if is_hardlink {
-            // Register extents for the first occurrence of this inode so that
-            // reflinks sharing the same blocks are caught, but always keep the file.
-            if seen_ids.insert(f.id) {
-                if let Ok(extents) = get_file_extents(&f.path) {
-                    if !extents.is_empty() {
-                        seen_extents.insert(extents);
-                    }
-                }
-            }
-            true
-        } else {
-            match get_file_extents(&f.path) {
-                Ok(extents) if !extents.is_empty() => {
-                    if seen_extents.contains(&extents) {
-                        false // reflink duplicate, drop
-                    } else {
-                        seen_extents.insert(extents);
-                        true
-                    }
-                }
-                _ => true, // on error or empty extents, keep for content hashing
+fn deduplicate_by_extents(
+    files: &mut Vec<FileInfo>,
+    filter: &FileGroupFilter,
+    progress: &dyn Fn(u64),
+) -> ReflinkPeers {
+    // For link and unique searches the representative's names are observable.
+    // Visit hardlinks first, even when the walker saw a reflink before them.
+    let mut links = std::collections::HashSet::new();
+    if !filter.group_by_id || matches!(filter.replication, Replication::Underreplicated(_)) {
+        let mut seen = std::collections::HashSet::new();
+        for file in files.iter() {
+            if !seen.insert(file.id) {
+                links.insert(file.id);
             }
         }
-    });
-    original_len - files.len()
+        if !links.is_empty() {
+            files.sort_unstable_by_key(|f| !links.contains(&f.id));
+        }
+    }
+
+    let mut by_inode = HashMap::with_capacity(files.len());
+    let mut by_mapping = HashMap::new();
+    let mut peers = ReflinkPeers::new();
+
+    // All names for an inode stay together. Only query its mapping once.
+    for file in std::mem::take(files) {
+        progress(1);
+        let representative = *by_inode.entry(file.id).or_insert_with(|| {
+            let Ok(extents) = get_file_extents(&file.path) else {
+                return file.id;
+            };
+            if extents.is_empty() {
+                return file.id;
+            }
+            // Physical offsets are only meaningful on the same device.
+            *by_mapping.entry((file.id.device, extents)).or_insert(file.id)
+        });
+        if representative == file.id || (!filter.group_by_id && links.contains(&file.id)) {
+            files.push(file);
+        } else {
+            peers.entry(representative).or_default().push(file);
+        }
+    }
+    peers
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn deduplicate_by_extents(_files: &mut Vec<FileInfo>, progress: &dyn Fn(u64)) -> usize {
-    let _ = progress;
-    0
+/// Restore paths only after filtering by physical replicas. In particular,
+/// a fully shared set must not reappear just because it has several names.
+fn restore_reflinks(groups: &mut [FileGroup<FileInfo>], mut peers: ReflinkPeers) {
+    if peers.is_empty() {
+        return;
+    }
+    for group in groups {
+        // --match-links may retain a group consisting only of hardlinks.
+        // Those paths alone are not a reason to reintroduce a reflink.
+        if group.files.iter().all(|f| f.id == group.files[0].id) {
+            continue;
+        }
+        for i in 0..group.files.len() {
+            if let Some(mut copies) = peers.remove(&group.files[i].id) {
+                group.files.append(&mut copies);
+            }
+        }
+    }
 }
 
-/// Collapses reflinked files within each group by comparing their physical extent maps.
-/// Files sharing the same extents are treated as a single replica.
-/// Returns the groups and the total count/size of collapsed files.
-/// On platforms without extent support, returns groups unchanged.
 fn collapse_reflinks(
     ctx: &GroupCtx<'_>,
     groups: Vec<FileGroup<FileInfo>>,
-) -> Vec<FileGroup<FileInfo>> {
+) -> (Vec<FileGroup<FileInfo>>, ReflinkPeers) {
     if !cfg!(any(target_os = "linux", target_os = "macos")) {
-        return groups;
+        return (groups, ReflinkPeers::new());
     }
 
-    let file_count = unique_file_count(groups.iter());
+    let file_count = file_count(groups.iter());
     let progress = ctx.log.progress_bar(
         &ctx.phases.format(Phase::CollapseReflinks),
         ProgressBarLength::Items(file_count as u64),
@@ -975,18 +984,24 @@ fn collapse_reflinks(
     let shared_count = std::sync::atomic::AtomicUsize::new(0);
     let shared_size = std::sync::atomic::AtomicU64::new(0);
 
-    let groups: Vec<_> = groups
+    let (groups, peers): (Vec<_>, Vec<_>) = groups
         .into_par_iter()
-        .update(|g| {
-            let file_len = g.file_len;
-            let dropped = deduplicate_by_extents(&mut g.files, &|n| progress.inc(n));
+        .filter_map(|mut g| {
+            let original_len = g.files.len();
+            let peers = deduplicate_by_extents(&mut g.files, &ctx.group_filter, &|n| {
+                progress.inc(n)
+            });
+            let dropped = original_len - g.files.len();
             if dropped > 0 {
                 shared_count.fetch_add(dropped, Ordering::Relaxed);
-                shared_size.fetch_add(file_len.0.saturating_mul(dropped as u64), Ordering::Relaxed);
+                shared_size.fetch_add(
+                    g.file_len.0.saturating_mul(dropped as u64),
+                    Ordering::Relaxed,
+                );
             }
+            g.matches(&ctx.group_filter).then_some((g, peers))
         })
-        .filter(|g| g.matches(&ctx.group_filter))
-        .collect();
+        .unzip();
 
     let sc = shared_count.load(Ordering::Relaxed);
     let ss = FileLen(shared_size.load(Ordering::Relaxed));
@@ -1003,7 +1018,7 @@ fn collapse_reflinks(
         "Found {} ({}) candidates after collapsing reflinks",
         stats.0, stats.1
     ));
-    groups
+    (groups, peers.into_iter().flatten().collect())
 }
 
 #[cfg(target_os = "linux")]
@@ -1354,10 +1369,11 @@ fn group_by_contents(
 /// 2. Get length and identifier of each file.
 /// 3. Group files by length.
 /// 4. In each group, remove duplicate files with the same identifier.
-/// 5. Collapse reflinked files sharing the same physical extents.
+/// 5. Select one representative per shared extent map for hashing.
 /// 6. Group files by hash of the prefix.
 /// 7. Group files by hash of the suffix.
 /// 8. Group files by hash of their full contents.
+/// 9. Restore reflink paths in the remaining duplicate groups.
 ///
 /// # Example
 /// ```
@@ -1395,7 +1411,7 @@ pub fn group_files(config: &GroupConfig, log: &dyn Log) -> Result<Vec<FileGroup<
         _ => {
             let size_groups = group_by_size(&ctx, matching_files);
             let size_groups_pruned = remove_same_files(&ctx, size_groups);
-            let mut size_groups_pruned = collapse_reflinks(&ctx, size_groups_pruned);
+            let (mut size_groups_pruned, peers) = collapse_reflinks(&ctx, size_groups_pruned);
             update_file_locations(&ctx, &mut size_groups_pruned);
             let prefix_len = ctx
                 .config
@@ -1403,11 +1419,15 @@ pub fn group_files(config: &GroupConfig, log: &dyn Log) -> Result<Vec<FileGroup<
                 .unwrap_or_else(|| prefix_len(&ctx.devices, flat_iter(&size_groups_pruned)));
             let prefix_groups = group_by_prefix(&ctx, prefix_len, size_groups_pruned);
             let suffix_groups = group_by_suffix(&ctx, prefix_len, prefix_groups);
-            if !ctx.config.skip_content_hash {
+            let mut groups = if !ctx.config.skip_content_hash {
                 group_by_contents(&ctx, prefix_len, suffix_groups)
             } else {
                 suffix_groups
+            };
+            if matches!(ctx.group_filter.replication, Replication::Overreplicated(_)) {
+                restore_reflinks(&mut groups, peers);
             }
+            groups
         }
     };
     groups.par_sort_by_key(|g| Reverse((g.file_len, g.file_hash.u128_prefix())));
@@ -2043,6 +2063,109 @@ mod test {
             let groups = group_files(&config, &test_log()).unwrap();
             assert_eq!(groups.len(), 2);
             assert!(groups.iter().all(|g| g.files.len() == 2));
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn mixed_reflinks_restore_only_matching_paths_after_hashing() {
+        if !cached_reflink_supported() {
+            return;
+        }
+        with_dir("main/mixed_reflinks", |root| {
+            let data = vec![0x5a; 256 * 1024];
+            let a = root.join("a");
+            let b = root.join("b");
+            let c = root.join("c");
+            let other = root.join("other");
+            std::fs::write(&a, &data).unwrap();
+            ::reflink::reflink(&a, &b).unwrap();
+            std::fs::write(&other, vec![0x7f; data.len()]).unwrap();
+            ::reflink::reflink(&other, root.join("other-clone")).unwrap();
+
+            let mut config = GroupConfig {
+                paths: vec![root.into()],
+                ..GroupConfig::default()
+            };
+            let log = test_log();
+            // Equal size, but two different contents, each already shared.
+            assert!(group_files(&config, &log).unwrap().is_empty());
+            std::fs::write(&c, &data).unwrap();
+            let groups = group_files(&config, &log).unwrap();
+            assert_eq!(groups.len(), 1);
+            assert_eq!(groups[0].paths(), vec![a.into(), b.into(), c.into()]);
+
+            // The three paths still represent only two independent copies.
+            config.rf_over = Some(2);
+            assert!(group_files(&config, &log).unwrap().is_empty());
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn modified_reflink_does_not_reuse_the_original_hash() {
+        use std::os::unix::fs::FileExt;
+
+        if !cached_reflink_supported() {
+            return;
+        }
+        with_dir("main/modified_reflink", |root| {
+            let original = root.join("a");
+            let clone = root.join("b");
+            let copy = root.join("c");
+            let data = vec![0x5a; 1024 * 1024];
+            std::fs::write(&original, &data).unwrap();
+            ::reflink::reflink(&original, &clone).unwrap();
+            std::fs::write(&copy, &data).unwrap();
+
+            // Intentionally leave a dirty page in the middle of the clone.
+            OpenOptions::new()
+                .write(true)
+                .open(&clone)
+                .unwrap()
+                .write_all_at(&[0x41; 4096], 512 * 1024)
+                .unwrap();
+            let config = GroupConfig {
+                paths: vec![root.into()],
+                ..GroupConfig::default()
+            };
+            let groups = group_files(&config, &test_log()).unwrap();
+            assert_eq!(groups.len(), 1);
+            assert_eq!(groups[0].paths(), vec![original.into(), copy.into()]);
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn reflink_cannot_hide_explicitly_matched_hardlinks() {
+        if !cached_reflink_supported() {
+            return;
+        }
+        with_dir("main/hardlinks_and_reflinks", |root| {
+            let a = root.join("a");
+            let b = root.join("b");
+            let clone = root.join("clone");
+            std::fs::write(&a, vec![0x5a; 256 * 1024]).unwrap();
+            hard_link(&a, &b).unwrap();
+            ::reflink::reflink(&a, &clone).unwrap();
+            let config = GroupConfig {
+                paths: vec![root.into()],
+                match_links: true,
+                ..GroupConfig::default()
+            };
+            let log = test_log();
+            let ctx = GroupCtx::new(&config, &log).unwrap();
+            let mut files = [&clone, &a, &b]
+                .into_iter()
+                .map(|p| file_info_or_log_err(p.into(), &ctx.devices, &log).unwrap())
+                .collect_vec();
+            let peers = deduplicate_by_extents(&mut files, &ctx.group_filter, &|_| {});
+            assert_eq!(files.len(), 2);
+            assert_eq!(files[0].id, files[1].id);
+            assert_eq!(peers[&files[0].id].len(), 1);
+            let groups = group_files(&config, &log).unwrap();
+            assert_eq!(groups.len(), 1);
+            assert_eq!(groups[0].paths(), vec![a.into(), b.into()]);
         });
     }
 

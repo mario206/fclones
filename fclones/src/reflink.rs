@@ -895,6 +895,67 @@ pub mod test {
         supported
     }
 
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn mixed_reflinks_converge_in_one_pass() {
+        use crate::dedupe::{dedupe, run_script, DedupeOp};
+        use crate::file::get_file_extents;
+        use crate::{group_files, DedupeConfig, GroupConfig, Priority};
+        use rayon::iter::ParallelIterator;
+
+        let _sequential = cfg::CrossTest::new(false);
+        if !fideduperange_supported() {
+            return;
+        }
+        with_dir("dedupe/mixed_reflinks", |root| {
+            // The first path is independent. Two other mappings have two
+            // and three owners. Every destination in the smaller set matters.
+            let data = vec![0x5a; 256 * 1024];
+            for name in ["a", "b", "d"] {
+                fs::write(root.join(name), &data).unwrap();
+            }
+            for (src, dst) in [("b", "c"), ("d", "e"), ("d", "f")] {
+                ::reflink::reflink(root.join(src), root.join(dst)).unwrap();
+            }
+            let log = StdLog::new();
+            let scan = GroupConfig {
+                paths: vec![root.into()],
+                ..GroupConfig::default()
+            };
+            let groups = group_files(&scan, &log).unwrap();
+            assert_eq!(groups.len(), 1);
+            assert_eq!(groups[0].files.len(), 6);
+            let op = DedupeOp::RefLink(Some(ReflinkMode::Safe));
+            let mut config = DedupeConfig {
+                trust_fast_reflinked_check: Some(true),
+                priority: vec![Priority::Bottom],
+                ..DedupeConfig::default()
+            };
+            let source = |config: &DedupeConfig| {
+                let (_, commands) = dedupe(groups.clone(), op.clone(), config, &log)
+                    .find_any(|_| true)
+                    .unwrap();
+                match &commands[0] {
+                    FsCommand::RefLink { target, .. } => target.path.to_path_buf(),
+                    _ => unreachable!(),
+                }
+            };
+            assert_eq!(source(&config), root.join("a"));
+            config.priority.clear();
+            assert_eq!(source(&config), root.join("d"));
+
+            let mapping = get_file_extents(&FcPath::from(root.join("d"))).unwrap();
+            assert!(!mapping.is_empty());
+            run_script(dedupe(groups, op, &config, &log), true, &log);
+            for name in ["a", "b", "c", "d", "e", "f"] {
+                let path = root.join(name);
+                assert_eq!(fs::read(&path).unwrap(), data);
+                assert_eq!(get_file_extents(&FcPath::from(path)).unwrap(), mapping);
+            }
+            assert!(group_files(&scan, &log).unwrap().is_empty());
+        });
+    }
+
     // Usually /dev/shm only exists on Linux.
     #[cfg(target_os = "linux")]
     fn test_reflink_command_fails_on_dev_shm_tmpfs() {

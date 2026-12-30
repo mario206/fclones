@@ -69,63 +69,69 @@ impl fmt::Display for FiemapExtent {
 /// Uses a fixed-size buffer (~64KB) similar to filefrag, avoiding large
 /// allocations for heavily fragmented files and eliminating the TOCTOU
 /// race of the previous two-phase approach.
-const EXTENT_BATCH_SIZE: u32 = 768;
+const EXTENT_BATCH_SIZE: usize = 768;
 
-fn get_extents(fd: i32) -> io::Result<Vec<FiemapExtent>> {
-    let buf_size = std::mem::size_of::<Fiemap>()
-        + EXTENT_BATCH_SIZE as usize * std::mem::size_of::<FiemapExtent>();
-    let mut buf = vec![0u8; buf_size];
-    let mut all_extents: Vec<FiemapExtent> = Vec::new();
-    let mut fm_start: u64 = 0;
+fn get_extents<const N: usize>(fd: i32) -> io::Result<Vec<FiemapExtent>> {
+    // Keep the header and its trailing extents contiguous and aligned.
+    #[repr(C)]
+    struct Request<const N: usize> {
+        header: Fiemap,
+        extents: [FiemapExtent; N],
+    }
 
+    let mut request = Request {
+        header: Fiemap {
+            fm_start: 0,
+            fm_length: u64::MAX,
+            fm_flags: FIEMAP_FLAG_SYNC,
+            fm_mapped_extents: 0,
+            fm_extent_count: N as u32,
+            fm_reserved: 0,
+        },
+        extents: [FiemapExtent::default(); N],
+    };
+    let mut result = Vec::new();
     loop {
-        // Zero out the buffer for safety
-        buf.iter_mut().for_each(|b| *b = 0);
-
-        // Fill header
-        let fm = unsafe { &mut *(buf.as_mut_ptr() as *mut Fiemap) };
-        fm.fm_start = fm_start;
-        fm.fm_length = u64::MAX;
-        fm.fm_flags = FIEMAP_FLAG_SYNC;
-        fm.fm_extent_count = EXTENT_BATCH_SIZE;
-
-        let ret = unsafe { libc::ioctl(fd, FS_IOC_FIEMAP, buf.as_mut_ptr()) };
+        request.header.fm_flags = FIEMAP_FLAG_SYNC;
+        request.header.fm_mapped_extents = 0;
+        // SAFETY: the request owns space for the N extents advertised by its header.
+        let ret = unsafe { libc::ioctl(fd, FS_IOC_FIEMAP, &mut request) };
         if ret < 0 {
             return Err(io::Error::last_os_error());
         }
-
-        let fm = unsafe { &*(buf.as_ptr() as *const Fiemap) };
-        let mapped = fm.fm_mapped_extents as usize;
-        if mapped == 0 {
+        let mapped = request.header.fm_mapped_extents as usize;
+        let batch = &request.extents[..mapped];
+        let Some(last) = batch.last() else {
             break;
-        }
-
-        // Read extents from the trailing part of buf
-        let extents_ptr = unsafe {
-            buf.as_ptr()
-                .add(std::mem::size_of::<Fiemap>())
-                .cast::<FiemapExtent>()
         };
-
-        let mut done = false;
-        for i in 0..mapped {
-            let extent = unsafe { *extents_ptr.add(i) };
-            // Advance fm_start past this extent for the next iteration
-            fm_start = extent.fe_logical + extent.fe_length;
-            all_extents.push(extent);
-
-            if extent.fe_flags & FIEMAP_EXTENT_LAST != 0 {
-                done = true;
-                break;
-            }
-        }
-
-        if done {
+        result.extend_from_slice(batch);
+        if last.fe_flags & FIEMAP_EXTENT_LAST != 0 {
             break;
         }
+        request.header.fm_start = last.fe_logical + last.fe_length;
     }
+    Ok(result)
+}
 
-    Ok(all_extents)
+/// A recently modified Btrfs clone can still have the original extent map
+/// until writeback. Use FIEMAP_FLAG_SYNC before reusing another inode's hash.
+#[cfg(target_os = "linux")]
+pub(crate) fn shared_extents(file: &File) -> io::Result<Vec<(u64, u64, u64)>> {
+    use fiemap::FiemapExtentFlags as Flags;
+
+    // Grouping probes every candidate. Use a small first batch for the
+    // common single-extent case, continuing until LAST on fragmented files.
+    let mut result = Vec::new();
+    for extent in get_extents::<16>(file.as_raw_fd())? {
+        let flags = Flags::from_bits_truncate(extent.fe_flags);
+        if !flags.contains(Flags::SHARED)
+            || flags.intersects(Flags::UNKNOWN | Flags::DELALLOC | Flags::UNWRITTEN | Flags::DATA_INLINE)
+        {
+            return Ok(Vec::new());
+        }
+        result.push((extent.fe_logical, extent.fe_physical, extent.fe_length));
+    }
+    Ok(result)
 }
 
 // ---------------------------------------------------------------------------
@@ -163,8 +169,8 @@ pub fn fast_check_reflinked(path1: &str, path2: &str, mute: bool) -> io::Result<
     let f1 = File::open(path1)?;
     let f2 = File::open(path2)?;
 
-    let ext1 = get_extents(f1.as_raw_fd())?;
-    let ext2 = get_extents(f2.as_raw_fd())?;
+    let ext1 = get_extents::<EXTENT_BATCH_SIZE>(f1.as_raw_fd())?;
+    let ext2 = get_extents::<EXTENT_BATCH_SIZE>(f2.as_raw_fd())?;
 
     // Print extent info (suppressed when mute is true)
     if !mute {
